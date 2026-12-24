@@ -19,7 +19,7 @@ prefix is ~lispm-mail-~.
 - *A mail account* whose server speaks IMAP and SMTP: Gmail, Outlook.com and Hotmail, iCloud,
   Yahoo, Fastmail, QQ Mail, NetEase, Zoho, GMX, or a server of your own.  Proton Mail is read
   through its Bridge.
-- *lispm-kit*, [[https://github.com/LispMachineLab/lispm-kit][LispM Kit]], with which each window declares its commands once: their keys, their
+- *lispm-kit*, [[https://github.com/LispMachineLab/lispm-ui][LispM UI]] (=lispm-kit=), with which each window declares its commands once: their keys, their
   menu items and, for the main ones, the words of a button.  The App Store installs it first.
 - *lispm-ui*, [[https://github.com/LispMachineLab/lispm-ui][LispM UI]], whose forms the settings and an account's form are, laid out as
   dialogs and drawn in its look wherever it draws.  The App Store installs it first too.
