@@ -814,8 +814,16 @@ counts, its Inbox and the mailboxes shown."
                  (lispm-mail-sync account-id mailbox))))))))))
 
 (defun lispm-mail--on-auth-reset ()
-  "Stop running mail workers when LispM Auth's store is reset."
-  (lispm-mail-stop-workers))
+  "Fail pending worker requests and stop workers when LispM Auth is reset."
+  (let ((reason "LispM Auth store was reset")
+        (workers nil))
+    (maphash (lambda (_id worker) (push worker workers)) lispm-mail--workers)
+    (dolist (worker workers)
+      (when-let* ((busy (lispm-mail--worker-busy worker)))
+        (setf (lispm-mail--worker-busy worker) nil)
+        (ignore-errors (funcall (cdr busy) nil reason)))
+      (lispm-mail--fail-queue worker reason))
+    (lispm-mail-stop-workers)))
 
 (add-hook 'lispm-auth-reset-hook #'lispm-mail--on-auth-reset)
 

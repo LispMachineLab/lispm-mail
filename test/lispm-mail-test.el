@@ -215,10 +215,9 @@
   (should (equal (lispm-mail--keychain-quote "p a\"ss\\x") "\"p a\\\"ss\\\\x\"")))
 
 (ert-deftest lispm-mail-test-lispm-auth-hooks-password ()
-  "Passwords route through `lispm-secret-*-functions' hooks with port-qualified IDs and 2-arg get."
+  "Passwords route through `lispm-secret-*-functions' hooks with single-store vault semantics."
   (lispm-mail-test-with-home
     (let* ((vault (make-hash-table :test #'equal))
-           (fallback (make-hash-table :test #'equal))
            (locked nil)
            (lispm-mail--auth-load-attempted t)
            (lispm-mail-password-store 'lispm-auth)
@@ -227,27 +226,19 @@
             (list (lambda (id _no-prompt) (unless locked (gethash id vault)))))
            (lispm-secret-set-functions (list (lambda (id secret) (puthash id secret vault) t)))
            (lispm-secret-delete-functions (list (lambda (id) (remhash id vault) t))))
-      (cl-letf (((symbol-function 'lispm-auth-locked-p) (lambda () locked))
-                ((symbol-function 'lispm-mail--fallback-password-read)
-                 (lambda (acct _store) (gethash (lispm-mail-account-id acct) fallback)))
-                ((symbol-function 'lispm-mail--fallback-password-delete)
-                 (lambda (acct _store) (remhash (lispm-mail-account-id acct) fallback))))
-        ;; Legacy fallback password exists before vault write.
-        (puthash "ada" "legacy-pw" fallback)
+      (cl-letf (((symbol-function 'lispm-auth-locked-p) (lambda () locked)))
         (lispm-mail-set-password lispm-mail-test-account "vault-secret")
         (should (equal (gethash "lispm-mail:ada@example.com@imap.example.com:993" vault)
                        "vault-secret"))
         ;; Vault-backed secrets are not cached in plaintext memory.
         (should-not (gethash "ada" lispm-mail--passwords))
         (should (equal (lispm-mail-password lispm-mail-test-account) "vault-secret"))
-        ;; Locking the vault (or cancelling unlock) must NOT fall back to legacy credentials.
+        ;; Locking the vault (or cancelling unlock) returns nil without fallback.
         (setq locked t)
         (should-not (lispm-mail-password lispm-mail-test-account))
         (setq locked nil)
-        ;; Forgetting removes BOTH vault and fallback entries so fallback cannot resurface.
         (lispm-mail-forget-password lispm-mail-test-account)
         (should-not (gethash "lispm-mail:ada@example.com@imap.example.com:993" vault))
-        (should-not (gethash "ada" fallback))
         (should-not (lispm-mail-password lispm-mail-test-account))))))
 
 (ert-deftest lispm-mail-test-lispm-auth-port-isolation-and-legacy-read ()
@@ -264,9 +255,7 @@
             '(:id "ada-143" :name "Ada" :address "ada@example.com"
               :imap (:host "imap.example.com" :port 143 :security starttls :user "ada@example.com")
               :smtp (:host "smtp.example.com" :port 465 :security tls :user "ada@example.com"))))
-      (cl-letf (((symbol-function 'lispm-auth-locked-p) (lambda () nil))
-                ((symbol-function 'lispm-mail--fallback-password-read) (lambda (_a _s) nil))
-                ((symbol-function 'lispm-mail--fallback-password-delete) (lambda (_a _s) nil)))
+      (cl-letf (((symbol-function 'lispm-auth-locked-p) (lambda () nil)))
         (lispm-mail-set-password lispm-mail-test-account "pw-993")
         (lispm-mail-set-password alt-port-account "pw-143")
         (should (equal (lispm-mail-password lispm-mail-test-account) "pw-993"))
@@ -276,53 +265,49 @@
         (puthash "lispm-mail:ada@example.com@imap.example.com" "legacy-vault-pw" vault)
         (should (equal (lispm-mail-password lispm-mail-test-account) "legacy-vault-pw"))))))
 
-(ert-deftest lispm-mail-test-lispm-auth-fallback-and-reconcile ()
-  "Fallback updates persist pending reconciliation and recover without clearing cache."
+(ert-deftest lispm-mail-test-lispm-auth-unavailable-fallback ()
+  "When LispM Auth is unavailable, password storage operates cleanly on auth-source."
   (lispm-mail-test-with-home
-    (let* ((vault (make-hash-table :test #'equal))
-           (auth-sources (list (expand-file-name "authinfo" home)))
+    (let* ((auth-sources (list (expand-file-name "authinfo" home)))
            (auth-source-do-cache nil)
            (lispm-mail--auth-load-attempted t)
            (lispm-mail-password-store 'lispm-auth)
-           (lispm-secret-available-functions (list (lambda () nil)))
-           (lispm-secret-get-functions (list (lambda (id _no-prompt) (gethash id vault))))
-           (lispm-secret-set-functions (list (lambda (id secret) (puthash id secret vault) t)))
-           (lispm-secret-delete-functions (list (lambda (id) (remhash id vault) t))))
-      ;; Stale password in vault before outage.
-      (puthash "lispm-mail:ada@example.com@imap.example.com:993" "stale-vault-pw" vault)
-      (cl-letf (((symbol-function 'lispm-auth-locked-p) (lambda () nil))
-                ((symbol-function 'lispm-mail--fallback-password-store) (lambda () 'auth-source)))
-        ;; Save new password while LispM Auth is unavailable -> writes to fallback + persists state.
-        (lispm-mail-set-password lispm-mail-test-account "updated-fallback-pw")
-        (should (file-exists-p (lispm-mail--reconcile-state-file)))
-        ;; Without clearing lispm-mail--passwords, LispM Auth coming back must reconcile.
-        (let ((lispm-secret-available-functions (list (lambda () t))))
-          (should (equal (lispm-mail-password lispm-mail-test-account) "updated-fallback-pw"))
-          (should (equal (gethash "lispm-mail:ada@example.com@imap.example.com:993" vault)
-                         "updated-fallback-pw"))
-          (should-not (file-exists-p (lispm-mail--reconcile-state-file)))
-          ;; Real auth-source-forget path (no mock) succeeds cleanly.
-          (lispm-mail-forget-password lispm-mail-test-account)
-          (should-not (gethash "lispm-mail:ada@example.com@imap.example.com:993" vault)))))))
+           (lispm-secret-available-functions (list (lambda () nil))))
+      (cl-letf (((symbol-function 'lispm-mail--fallback-password-store) (lambda () 'auth-source)))
+        (lispm-mail-set-password lispm-mail-test-account "fallback-pw")
+        (clrhash lispm-mail--passwords)
+        (should (equal (lispm-mail-password lispm-mail-test-account) "fallback-pw"))
+        ;; Real auth-source-forget path (no mock) succeeds cleanly with single spec arg.
+        (lispm-mail-forget-password lispm-mail-test-account)
+        (should-not (gethash "ada" lispm-mail--passwords))))))
 
 (ert-deftest lispm-mail-test-lispm-auth-no-prompt-and-reset ()
-  "Background checks pass no-prompt=t and vault reset stops workers."
+  "Background checks pass no-prompt=t and vault reset fails pending worker requests."
   (lispm-mail-test-with-home
     (let* ((seen-no-prompt nil)
-           (stopped nil)
+           (busy-error nil)
+           (queued-error nil)
            (lispm-mail--auth-load-attempted t)
            (lispm-mail-password-store 'lispm-auth)
+           (lispm-mail--workers (make-hash-table :test #'equal))
            (lispm-secret-available-functions (list (lambda () t)))
            (lispm-secret-get-functions
             (list (lambda (_id no-prompt) (setq seen-no-prompt no-prompt) nil))))
-      (cl-letf (((symbol-function 'lispm-auth-locked-p) (lambda () t))
-                ((symbol-function 'lispm-mail-stop-workers) (lambda (&optional _) (setq stopped t))))
+      (cl-letf (((symbol-function 'lispm-auth-locked-p) (lambda () t)))
         (should-not (lispm-mail-password lispm-mail-test-account t))
         (should (eq seen-no-prompt t))
-        (puthash "ada" "cached" lispm-mail--passwords)
-        (run-hooks 'lispm-auth-reset-hook)
-        (should-not (gethash "ada" lispm-mail--passwords))
-        (should stopped)))))
+        (let ((worker (lispm-mail--worker-create
+                       :id "ada"
+                       :busy (cons 1 (lambda (_val err) (setq busy-error err)))
+                       :queue (list (list 1 2 'send nil
+                                          (lambda (_val err) (setq queued-error err)))))))
+          (puthash "ada" worker lispm-mail--workers)
+          (puthash "ada" "cached" lispm-mail--passwords)
+          (run-hooks 'lispm-auth-reset-hook)
+          (should-not (gethash "ada" lispm-mail--passwords))
+          (should (equal busy-error "LispM Auth store was reset"))
+          (should (equal queued-error "LispM Auth store was reset"))
+          (should (= (hash-table-count lispm-mail--workers) 0)))))))
 
 (ert-deftest lispm-mail-test-lispm-auth-direct-api-password ()
   "Public `lispm-auth-secret-*' functions are used when hooks are not populated."
@@ -338,9 +323,7 @@
                 ((symbol-function 'lispm-auth-secret-available-p) (lambda () t))
                 ((symbol-function 'lispm-auth-secret-get) (lambda (id _no-prompt) (gethash id vault)))
                 ((symbol-function 'lispm-auth-secret-set) (lambda (id secret) (puthash id secret vault) t))
-                ((symbol-function 'lispm-auth-secret-delete) (lambda (id) (remhash id vault) t))
-                ((symbol-function 'lispm-mail--fallback-password-read) (lambda (_a _s) nil))
-                ((symbol-function 'lispm-mail--fallback-password-delete) (lambda (_a _s) nil)))
+                ((symbol-function 'lispm-auth-secret-delete) (lambda (id) (remhash id vault) t)))
         (lispm-mail-set-password lispm-mail-test-account "api-secret")
         (clrhash lispm-mail--passwords)
         (should (equal (lispm-mail-password lispm-mail-test-account) "api-secret"))
