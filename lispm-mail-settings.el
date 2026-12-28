@@ -188,7 +188,8 @@ setting's is the variable it sets, saved as it is changed."
     (lispm-mail-password-store
      :type choice :label "Keep passwords in"
      :choices ,(lambda ()
-                 (append (and (eq system-type 'darwin) '((keychain . "The macOS Keychain")))
+                 (append '((lispm-auth . "LispM Auth"))
+                         (and (eq system-type 'darwin) '((keychain . "The macOS Keychain")))
                          '((auth-source . "auth-source (~/.authinfo…)"))))
      :help "Passwords kept before stay where they are: save each account again to move them."
      :on-change ,(lispm-mail-settings--saved 'lispm-mail-password-store))))
