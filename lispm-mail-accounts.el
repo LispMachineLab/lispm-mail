@@ -27,8 +27,9 @@
 ;; `lispm-mail-accounts', which its settings window edits; their
 ;; servers, found from the address for the providers most people have
 ;; (`lispm-mail-providers') or asked of Thunderbird's database of
-;; providers; and their passwords, kept in the macOS Keychain or with
-;; auth-source, never in the accounts themselves.  An account of a
+;; providers; and their passwords, kept in LispM Auth when available or
+;; in the macOS Keychain / auth-source as a fallback, never in the
+;; accounts themselves.  An account of a
 ;; provider that lets mail programs in only through its own page, as
 ;; Outlook.com and Gmail do, signs in there instead (lispm-mail-sign-in.el),
 ;; and what it gets, a token, is kept as a password would be.
@@ -75,13 +76,32 @@ settings window, \\[lispm-mail-settings], edits them."
   :type '(choice (const :tag "The first" nil) string)
   :group 'lispm-mail)
 
-(defcustom lispm-mail-password-store (if (and (eq system-type 'darwin) (executable-find "security"))
-                                         'keychain
-                                       'auth-source)
+(defvar lispm-secret-available-functions nil
+  "Hook functions returning non-nil when a LispM secret store is available.")
+
+(defvar lispm-secret-get-functions nil
+  "Hook functions returning the secret for ID, or nil.")
+
+(defvar lispm-secret-set-functions nil
+  "Hook functions storing SECRET under ID, returning non-nil on success.")
+
+(defvar lispm-secret-delete-functions nil
+  "Hook functions deleting the secret for ID.")
+
+(declare-function lispm-auth-secret-available-p "lispm-auth-core" ())
+(declare-function lispm-auth-secret-get "lispm-auth-core" (id &optional no-prompt))
+(declare-function lispm-auth-secret-set "lispm-auth-core" (id secret))
+(declare-function lispm-auth-secret-delete "lispm-auth-core" (id))
+
+(defcustom lispm-mail-password-store 'lispm-auth
   "Where the accounts' passwords are kept.
+`lispm-auth', LispM Auth's encrypted secret store via its
+`lispm-secret-*-functions' hooks (falling back to the macOS Keychain
+or `auth-source' when LispM Auth is unavailable);
 `keychain', the macOS Keychain, through its security program;
 `auth-source', the first of your `auth-sources' that can be written."
-  :type '(choice (const :tag "The macOS Keychain" keychain)
+  :type '(choice (const :tag "LispM Auth (with fallback)" lispm-auth)
+                 (const :tag "The macOS Keychain" keychain)
                  (const :tag "auth-source" auth-source))
   :group 'lispm-mail)
 
@@ -468,6 +488,57 @@ returns it, or nil."
   (let ((imap (plist-get account :imap)))
     (format "%s@%s" (plist-get imap :user) (plist-get imap :host))))
 
+(defun lispm-mail--secret-id (account)
+  "Return the LispM Auth secret identifier for ACCOUNT."
+  (format "lispm-mail:%s" (lispm-mail--password-key account)))
+
+(defun lispm-mail--secret-store-available-p ()
+  "Return non-nil when LispM Auth's secret store is available."
+  (cond
+   ((and (boundp 'lispm-secret-available-functions) lispm-secret-available-functions)
+    (and (run-hook-with-args-until-success 'lispm-secret-available-functions) t))
+   ((fboundp 'lispm-auth-secret-available-p)
+    (and (lispm-auth-secret-available-p) t))))
+
+(defun lispm-mail--secret-get (id)
+  "Return secret ID from LispM Auth hooks or public API, or nil."
+  (cond
+   ((and (boundp 'lispm-secret-get-functions) lispm-secret-get-functions)
+    (run-hook-with-args-until-success 'lispm-secret-get-functions id))
+   ((fboundp 'lispm-auth-secret-get)
+    (lispm-auth-secret-get id))))
+
+(defun lispm-mail--secret-set (id secret)
+  "Store SECRET under ID via LispM Auth hooks or public API.
+Return non-nil when stored."
+  (cond
+   ((and (boundp 'lispm-secret-set-functions) lispm-secret-set-functions)
+    (run-hook-with-args-until-success 'lispm-secret-set-functions id secret))
+   ((fboundp 'lispm-auth-secret-set)
+    (lispm-auth-secret-set id secret))))
+
+(defun lispm-mail--secret-delete (id)
+  "Delete secret ID via LispM Auth hooks or public API."
+  (cond
+   ((and (boundp 'lispm-secret-delete-functions) lispm-secret-delete-functions)
+    (run-hook-with-args-until-success 'lispm-secret-delete-functions id))
+   ((fboundp 'lispm-auth-secret-delete)
+    (lispm-auth-secret-delete id))))
+
+(defun lispm-mail--fallback-password-store ()
+  "Return the fallback password store when LispM Auth is unavailable."
+  (if (and (eq system-type 'darwin) (executable-find "security"))
+      'keychain
+    'auth-source))
+
+(defun lispm-mail--effective-password-store ()
+  "Return the active password store for the current session."
+  (if (eq lispm-mail-password-store 'lispm-auth)
+      (if (lispm-mail--secret-store-available-p)
+          'lispm-auth
+        (lispm-mail--fallback-password-store))
+    lispm-mail-password-store))
+
 (defun lispm-mail--keychain-quote (text)
   "Return TEXT quoted for a line the security program reads."
   (concat "\"" (replace-regexp-in-string "[\"\\]" "\\\\\\&" text) "\""))
@@ -515,25 +586,18 @@ command line, where other programs could read it."
           :user (plist-get imap :user)
           :port (number-to-string (or (plist-get imap :port) 993)))))
 
-(defun lispm-mail-password (account)
-  "Return ACCOUNT's password, or nil when none is kept.
-For an account signing in on its provider's page, it is the token
-signing it in again, the refresh token."
-  (let ((id (lispm-mail-account-id account)))
-    (or (gethash id lispm-mail--passwords)
-        (when-let* ((password
-                     (pcase lispm-mail-password-store
-                       ('keychain (lispm-mail--keychain-read (lispm-mail--password-key account)))
-                       (_ (when-let* ((found (car (apply #'auth-source-search :max 1
-                                                         (lispm-mail--auth-source-spec account))))
-                                      (secret (plist-get found :secret)))
-                            (if (functionp secret) (funcall secret) secret))))))
-          (puthash id password lispm-mail--passwords)
-          password))))
+(defun lispm-mail--fallback-password-read (account store)
+  "Read ACCOUNT's password from fallback STORE (`keychain' or `auth-source')."
+  (pcase store
+    ('keychain (lispm-mail--keychain-read (lispm-mail--password-key account)))
+    (_ (when-let* ((found (car (apply #'auth-source-search :max 1
+                                      (lispm-mail--auth-source-spec account))))
+                   (secret (plist-get found :secret)))
+         (if (functionp secret) (funcall secret) secret)))))
 
-(defun lispm-mail-set-password (account password)
-  "Keep PASSWORD as ACCOUNT's password."
-  (pcase lispm-mail-password-store
+(defun lispm-mail--fallback-password-write (account password store)
+  "Write PASSWORD for ACCOUNT to fallback STORE (`keychain' or `auth-source')."
+  (pcase store
     ('keychain (lispm-mail--keychain-write (lispm-mail--password-key account) password))
     (_ (let ((file (seq-find #'stringp auth-sources)))
          ;; auth-source writes only to a file there already.
@@ -547,15 +611,49 @@ signing it in again, the refresh token."
                                  (lispm-mail--auth-source-spec account)))))
          (when-let* ((save (plist-get found :save-function)))
            (funcall save))
-         (auth-source-forget-all-cached))))
+         (auth-source-forget-all-cached)))))
+
+(defun lispm-mail--fallback-password-delete (account store)
+  "Delete ACCOUNT's password from fallback STORE (`keychain' or `auth-source')."
+  (pcase store
+    ('keychain (lispm-mail--keychain-delete (lispm-mail--password-key account)))
+    (_ (apply #'auth-source-forget (lispm-mail--auth-source-spec account)))))
+
+(defun lispm-mail-password (account)
+  "Return ACCOUNT's password, or nil when none is kept.
+For an account signing in on its provider's page, it is the token
+signing it in again, the refresh token."
+  (let ((id (lispm-mail-account-id account)))
+    (or (gethash id lispm-mail--passwords)
+        (when-let* ((store (lispm-mail--effective-password-store))
+                    (password
+                     (pcase store
+                       ('lispm-auth
+                        (or (lispm-mail--secret-get (lispm-mail--secret-id account))
+                            (lispm-mail--fallback-password-read
+                             account (lispm-mail--fallback-password-store))))
+                       (_ (lispm-mail--fallback-password-read account store)))))
+          (puthash id password lispm-mail--passwords)
+          password))))
+
+(defun lispm-mail-set-password (account password)
+  "Keep PASSWORD as ACCOUNT's password."
+  (let ((store (lispm-mail--effective-password-store)))
+    (pcase store
+      ('lispm-auth
+       (unless (lispm-mail--secret-set (lispm-mail--secret-id account) password)
+         (error "LispM Auth did not keep the password")))
+      (_ (lispm-mail--fallback-password-write account password store))))
   (puthash (lispm-mail-account-id account) password lispm-mail--passwords))
 
 (defun lispm-mail-forget-password (account)
   "Forget ACCOUNT's password, here and where it is kept."
   (remhash (lispm-mail-account-id account) lispm-mail--passwords)
-  (pcase lispm-mail-password-store
-    ('keychain (lispm-mail--keychain-delete (lispm-mail--password-key account)))
-    (_ (apply #'auth-source-forget (lispm-mail--auth-source-spec account)))))
+  (let ((store (lispm-mail--effective-password-store)))
+    (pcase store
+      ('lispm-auth
+       (lispm-mail--secret-delete (lispm-mail--secret-id account)))
+      (_ (lispm-mail--fallback-password-delete account store)))))
 
 (defun lispm-mail-server (account which)
   "Return ACCOUNT's server WHICH, `imap' or `smtp', with what logs in to

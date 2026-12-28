@@ -4,8 +4,9 @@ EMACS ?= emacs
 LISPM_UI ?= ../lispm-ui
 LOAD_PATH = -L . -L $(LISPM_UI)
 
-FILES = lispm-mail-worker.el lispm-mail-style.el lispm-mail-accounts.el lispm-mail-data.el lispm-mail-sign-in.el lispm-mail-view.el \
-	lispm-mail-compose.el lispm-mail-settings.el lispm-mail.el
+FILES = lispm-mail-worker-transport.el lispm-mail-worker.el lispm-mail-style.el lispm-mail-accounts.el \
+	lispm-mail-data.el lispm-mail-sign-in.el lispm-mail-view.el lispm-mail-compose.el \
+	lispm-mail-settings.el lispm-mail-ui.el lispm-mail.el
 
 .PHONY: test compile secrets
 

@@ -214,6 +214,65 @@
   "What the Keychain is given is quoted as its program reads it."
   (should (equal (lispm-mail--keychain-quote "p a\"ss\\x") "\"p a\\\"ss\\\\x\"")))
 
+(ert-deftest lispm-mail-test-lispm-auth-hooks-password ()
+  "Passwords route through `lispm-secret-*-functions' hooks when available."
+  (lispm-mail-test-with-home
+    (let* ((vault (make-hash-table :test #'equal))
+           (lispm-mail-password-store 'lispm-auth)
+           (lispm-secret-available-functions (list (lambda () t)))
+           (lispm-secret-get-functions (list (lambda (id) (gethash id vault))))
+           (lispm-secret-set-functions (list (lambda (id secret) (puthash id secret vault) t)))
+           (lispm-secret-delete-functions (list (lambda (id) (remhash id vault) t))))
+      (lispm-mail-set-password lispm-mail-test-account "vault-secret")
+      (should (equal (gethash "lispm-mail:ada@example.com@imap.example.com" vault) "vault-secret"))
+      (clrhash lispm-mail--passwords)
+      (should (equal (lispm-mail-password lispm-mail-test-account) "vault-secret"))
+      (lispm-mail-forget-password lispm-mail-test-account)
+      (should-not (gethash "lispm-mail:ada@example.com@imap.example.com" vault))
+      (cl-letf (((symbol-function 'lispm-mail--fallback-password-read) (lambda (_a _s) nil)))
+        (should-not (lispm-mail-password lispm-mail-test-account))))))
+
+(ert-deftest lispm-mail-test-lispm-auth-fallback-password ()
+  "When LispM Auth is unavailable, password storage falls back cleanly to auth-source."
+  (lispm-mail-test-with-home
+    (let* ((auth-sources (list (expand-file-name "authinfo" home)))
+           (auth-source-do-cache nil)
+           (lispm-mail-password-store 'lispm-auth)
+           (lispm-secret-available-functions (list (lambda () nil)))
+           (lispm-secret-get-functions nil)
+           (lispm-secret-set-functions nil)
+           (lispm-secret-delete-functions nil))
+      (cl-letf (((symbol-function 'lispm-mail--fallback-password-store) (lambda () 'auth-source)))
+        (lispm-mail-set-password lispm-mail-test-account "fallback-secret")
+        (clrhash lispm-mail--passwords)
+        (should (equal (lispm-mail-password lispm-mail-test-account) "fallback-secret"))
+        ;; When LispM Auth later becomes available without migrating the key yet,
+        ;; reading still finds the legacy fallback password.
+        (let ((lispm-secret-available-functions (list (lambda () t)))
+              (lispm-secret-get-functions (list (lambda (_id) nil))))
+          (clrhash lispm-mail--passwords)
+          (should (equal (lispm-mail-password lispm-mail-test-account) "fallback-secret")))))))
+
+(ert-deftest lispm-mail-test-lispm-auth-direct-api-password ()
+  "Public `lispm-auth-secret-*' functions are used when hooks are not populated."
+  (lispm-mail-test-with-home
+    (let* ((vault (make-hash-table :test #'equal))
+           (lispm-mail-password-store 'lispm-auth)
+           (lispm-secret-available-functions nil)
+           (lispm-secret-get-functions nil)
+           (lispm-secret-set-functions nil)
+           (lispm-secret-delete-functions nil))
+      (cl-letf (((symbol-function 'lispm-auth-secret-available-p) (lambda () t))
+                ((symbol-function 'lispm-auth-secret-get) (lambda (id &optional _) (gethash id vault)))
+                ((symbol-function 'lispm-auth-secret-set) (lambda (id secret) (puthash id secret vault) t))
+                ((symbol-function 'lispm-auth-secret-delete) (lambda (id) (remhash id vault) t))
+                ((symbol-function 'lispm-mail--fallback-password-read) (lambda (_a _s) nil)))
+        (lispm-mail-set-password lispm-mail-test-account "api-secret")
+        (clrhash lispm-mail--passwords)
+        (should (equal (lispm-mail-password lispm-mail-test-account) "api-secret"))
+        (lispm-mail-forget-password lispm-mail-test-account)
+        (should-not (lispm-mail-password lispm-mail-test-account))))))
+
 ;;;; Signing in on a provider's page
 
 (defun lispm-mail-test-http-response (status json)

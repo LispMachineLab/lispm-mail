@@ -97,9 +97,12 @@ once it is sent, or what went wrong.")
 
 (defun lispm-mail--worker-command (&rest arguments)
   "Return the command starting a background Emacs, with ARGUMENTS after."
-  (append (list (expand-file-name invocation-name invocation-directory)
-                "-Q" "--batch" "-l" (lispm-mail--worker-file))
-          arguments))
+  (let ((worker-file (lispm-mail--worker-file)))
+    (append (list (expand-file-name invocation-name invocation-directory)
+                  "-Q" "--batch"
+                  "-L" (file-name-directory worker-file)
+                  "-l" worker-file)
+            arguments)))
 
 (defun lispm-mail-worker-state (id)
   "Return the state of account ID's connection: (STATE . ERROR).
