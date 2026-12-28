@@ -190,14 +190,23 @@ taking them out of it."
       (error (message "LispM Mail: the new sign-in of %s could not be kept: %s"
                       (lispm-mail-account-title account) (error-message-string err))))))
 
+(defvar lispm-mail--no-prompt nil
+  "Non-nil during automatic background mail checks to avoid unlock prompts.")
+
 (defun lispm-mail--start (worker)
   "Start WORKER's Emacs, its first request to log in to the account's server."
   (let* ((id (lispm-mail--worker-id worker))
          (account (lispm-mail-account id))
-         (server (and account (lispm-mail-server account 'imap))))
+         (server (and account (lispm-mail-server account 'imap lispm-mail--no-prompt))))
     (cond
      ((null account)
       (lispm-mail--fail-queue worker "No such account"))
+     ((and lispm-mail--no-prompt
+           (lispm-mail--vault-locked-p)
+           (null (plist-get server :oauth))
+           (null (plist-get server :password)))
+      (lispm-mail--set-state worker 'offline "LispM Auth is locked")
+      (lispm-mail--fail-queue worker "LispM Auth is locked"))
      ((and (plist-get account :sign-in) (not (plist-get server :oauth)))
       (lispm-mail--set-state worker 'offline "This account is not signed in")
       (lispm-mail--fail-queue worker "This account is not signed in: open Settings"))
@@ -804,6 +813,17 @@ counts, its Inbox and the mailboxes shown."
                (dolist (mailbox boxes)
                  (lispm-mail-sync account-id mailbox))))))))))
 
+(defun lispm-mail--on-auth-reset ()
+  "Stop running mail workers when LispM Auth's store is reset."
+  (lispm-mail-stop-workers))
+
+(add-hook 'lispm-auth-reset-hook #'lispm-mail--on-auth-reset)
+
+(defun lispm-mail--check-automatically ()
+  "Run a scheduled background mail check without interactive unlock prompts."
+  (let ((lispm-mail--no-prompt t))
+    (lispm-mail-check)))
+
 (defun lispm-mail-start-checking ()
   "Check for new mail every `lispm-mail-check-interval' minutes from now on."
   (when lispm-mail--timer
@@ -811,7 +831,7 @@ counts, its Inbox and the mailboxes shown."
   (setq lispm-mail--timer
         (and lispm-mail-check-interval (> lispm-mail-check-interval 0) lispm-mail-accounts
              (run-at-time (* 60 lispm-mail-check-interval) (* 60 lispm-mail-check-interval)
-                          #'lispm-mail-check))))
+                          #'lispm-mail--check-automatically))))
 
 (defun lispm-mail-stop-checking ()
   "Check for new mail no longer, until asked."

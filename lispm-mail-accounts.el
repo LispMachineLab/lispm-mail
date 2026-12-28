@@ -88,6 +88,10 @@ settings window, \\[lispm-mail-settings], edits them."
 (defvar lispm-secret-delete-functions nil
   "Hook functions deleting the secret for ID.")
 
+(defvar lispm-mail-directory)
+(defvar read-eval)
+
+(declare-function lispm-auth-locked-p "lispm-auth-core" ())
 (declare-function lispm-auth-secret-available-p "lispm-auth-core" ())
 (declare-function lispm-auth-secret-get "lispm-auth-core" (id &optional no-prompt))
 (declare-function lispm-auth-secret-set "lispm-auth-core" (id secret))
@@ -483,9 +487,6 @@ returns it, or nil."
 (defvar lispm-mail--passwords (make-hash-table :test #'equal)
   "The fallback passwords read so far, by account :id.")
 
-(defvar lispm-mail--fallback-preferred (make-hash-table :test #'equal)
-  "Account IDs whose password was updated in fallback while LispM Auth was off.")
-
 (defvar lispm-mail--auth-load-attempted nil
   "Non-nil once LispM Mail has tried to load `lispm-auth'.")
 
@@ -496,6 +497,60 @@ returns it, or nil."
 (add-hook 'lispm-auth-lock-hook #'lispm-mail--clear-password-cache)
 (add-hook 'lispm-auth-auto-lock-hook #'lispm-mail--clear-password-cache)
 (add-hook 'lispm-auth-reset-hook #'lispm-mail--clear-password-cache)
+
+(defun lispm-mail--reconcile-state-file ()
+  "Return the file recording secret IDs pending vault reconciliation."
+  (expand-file-name "pending-vault-reconcile.eld"
+                    (if (boundp 'lispm-mail-directory)
+                        lispm-mail-directory
+                      (locate-user-emacs-file "lispm-mail/"))))
+
+(defun lispm-mail--read-pending-reconcile ()
+  "Return the persisted list of secret IDs pending vault reconciliation."
+  (let ((file (lispm-mail--reconcile-state-file)))
+    (when (file-readable-p file)
+      (condition-case nil
+          (with-temp-buffer
+            (insert-file-contents file)
+            (let* ((read-eval nil)
+                   (data (read (current-buffer))))
+              (and (listp data) (seq-filter #'stringp data))))
+        (error nil)))))
+
+(defun lispm-mail--write-pending-reconcile (ids)
+  "Persist IDS, secret IDs pending vault reconciliation, to disk."
+  (let ((file (lispm-mail--reconcile-state-file)))
+    (if (null ids)
+        (when (file-exists-p file)
+          (delete-file file))
+      (make-directory (file-name-directory file) t)
+      (with-temp-file file
+        (prin1 (seq-uniq ids) (current-buffer))
+        (insert "\n"))
+      (set-file-modes file #o600))))
+
+(defun lispm-mail--mark-reconcile-pending (account)
+  "Record ACCOUNT as having a fallback password update pending vault sync."
+  (let ((secret-id (lispm-mail--secret-id account)))
+    (lispm-mail--write-pending-reconcile
+     (cons secret-id (lispm-mail--read-pending-reconcile)))))
+
+(defun lispm-mail--clear-reconcile-pending (account)
+  "Remove ACCOUNT from the pending vault reconciliation list."
+  (let* ((ids (lispm-mail--read-pending-reconcile))
+         (remaining (delete (lispm-mail--legacy-secret-id account)
+                            (delete (lispm-mail--secret-id account)
+                                    (copy-sequence ids)))))
+    (unless (equal remaining ids)
+      (lispm-mail--write-pending-reconcile remaining))))
+
+(defun lispm-mail--reconcile-pending-p (account)
+  "Return non-nil when ACCOUNT has a fallback update pending vault sync."
+  (and (member (lispm-mail--secret-id account) (lispm-mail--read-pending-reconcile)) t))
+
+(defun lispm-mail--vault-locked-p ()
+  "Return non-nil when LispM Auth is known to be locked."
+  (and (fboundp 'lispm-auth-locked-p) (lispm-auth-locked-p) t))
 
 (defun lispm-mail--password-key (account)
   "Return what ACCOUNT's password is kept under: its IMAP user at its server."
@@ -631,7 +686,9 @@ command line, where other programs could read it."
 (defun lispm-mail--fallback-password-write (account password store)
   "Write PASSWORD for ACCOUNT to fallback STORE (`keychain' or `auth-source')."
   (pcase store
-    ('keychain (lispm-mail--keychain-write (lispm-mail--password-key account) password))
+    ('keychain
+     (lispm-mail--keychain-write (lispm-mail--password-key account) password)
+     t)
     (_ (let ((file (seq-find #'stringp auth-sources)))
          ;; auth-source writes only to a file there already.
          (when (and file (not (string-suffix-p ".gpg" file))
@@ -641,48 +698,65 @@ command line, where other programs could read it."
        (auth-source-forget-all-cached)
        (let* ((auth-source-save-behavior t)
               (found (car (apply #'auth-source-search :max 1 :create t :secret password
-                                 (lispm-mail--auth-source-spec account)))))
-         (when-let* ((save (plist-get found :save-function)))
-           (funcall save))
-         (auth-source-forget-all-cached)))))
+                                 (lispm-mail--auth-source-spec account))))
+              (save (plist-get found :save-function)))
+         (unless (functionp save)
+           (error "auth-source did not provide a way to save the password"))
+         (funcall save)
+         (auth-source-forget-all-cached)
+         t))))
 
 (defun lispm-mail--fallback-password-delete (account store)
   "Delete ACCOUNT's password from fallback STORE (`keychain' or `auth-source')."
   (pcase store
-    ('keychain (lispm-mail--keychain-delete (lispm-mail--password-key account)))
-    (_ (apply #'auth-source-forget (lispm-mail--auth-source-spec account)))))
+    ('keychain
+     (when (executable-find "security")
+       (lispm-mail--keychain-delete (lispm-mail--password-key account))))
+    (_ (condition-case nil
+           (auth-source-forget (lispm-mail--auth-source-spec account))
+         (error nil)))))
 
-(defun lispm-mail--vault-password-read (account)
-  "Read ACCOUNT's password from LispM Auth, checking port-qualified then legacy ID."
-  (or (lispm-mail--secret-get (lispm-mail--secret-id account) nil)
-      (lispm-mail--secret-get (lispm-mail--legacy-secret-id account) nil)))
+(defun lispm-mail--vault-password-read (account &optional no-prompt)
+  "Read ACCOUNT's password from LispM Auth, checking port-qualified then legacy ID.
+When NO-PROMPT is non-nil, do not prompt to unlock a locked store."
+  (or (lispm-mail--secret-get (lispm-mail--secret-id account) no-prompt)
+      (unless (lispm-mail--vault-locked-p)
+        (lispm-mail--secret-get (lispm-mail--legacy-secret-id account) no-prompt))))
 
-(defun lispm-mail-password (account)
+(defun lispm-mail-password (account &optional no-prompt)
   "Return ACCOUNT's password, or nil when none is kept.
-For an account signing in on its provider's page, it is the token
-signing it in again, the refresh token."
-  (let ((id (lispm-mail-account-id account)))
-    (or (gethash id lispm-mail--passwords)
-        (let ((store (lispm-mail--effective-password-store)))
-          (pcase store
-            ('lispm-auth
-             (if (gethash id lispm-mail--fallback-preferred)
-                 (let ((fallback (lispm-mail--fallback-password-read
-                                  account (lispm-mail--fallback-password-store))))
-                   (if fallback
-                       (progn
-                         ;; Reconcile into LispM Auth now that it is available again.
-                         (when (lispm-mail--secret-set (lispm-mail--secret-id account) fallback)
-                           (remhash id lispm-mail--fallback-preferred))
-                         fallback)
-                     (remhash id lispm-mail--fallback-preferred)
-                     (lispm-mail--vault-password-read account)))
-               (or (lispm-mail--vault-password-read account)
-                   (lispm-mail--fallback-password-read
-                    account (lispm-mail--fallback-password-store)))))
-            (_ (when-let* ((password (lispm-mail--fallback-password-read account store)))
-                 (puthash id password lispm-mail--passwords)
-                 password)))))))
+When NO-PROMPT is non-nil, do not prompt to unlock a locked LispM Auth
+store.  For an account signing in on its provider's page, it is the
+token signing it in again, the refresh token."
+  (let ((id (lispm-mail-account-id account))
+        (store (lispm-mail--effective-password-store)))
+    (pcase store
+      ('lispm-auth
+       (if (lispm-mail--reconcile-pending-p account)
+           (let ((fallback (or (gethash id lispm-mail--passwords)
+                               (lispm-mail--fallback-password-read
+                                account (lispm-mail--fallback-password-store)))))
+             (if fallback
+                 (progn
+                   ;; Reconcile into LispM Auth once available and unlocked
+                   ;; (skip prompting during background no-prompt checks).
+                   (unless (and no-prompt (lispm-mail--vault-locked-p))
+                     (when (lispm-mail--secret-set (lispm-mail--secret-id account) fallback)
+                       (lispm-mail--clear-reconcile-pending account)
+                       (remhash id lispm-mail--passwords)))
+                   fallback)
+               (lispm-mail--clear-reconcile-pending account)
+               (lispm-mail--vault-password-read account no-prompt)))
+         (or (lispm-mail--vault-password-read account no-prompt)
+             ;; Never silently fall back to legacy stores when the vault is locked
+             ;; (e.g. user cancelled unlock or background check deferred).
+             (unless (lispm-mail--vault-locked-p)
+               (lispm-mail--fallback-password-read
+                account (lispm-mail--fallback-password-store))))))
+      (_ (or (gethash id lispm-mail--passwords)
+             (when-let* ((password (lispm-mail--fallback-password-read account store)))
+               (puthash id password lispm-mail--passwords)
+               password))))))
 
 (defun lispm-mail-set-password (account password)
   "Keep PASSWORD as ACCOUNT's password."
@@ -694,18 +768,17 @@ signing it in again, the refresh token."
          (error "LispM Auth did not keep the password"))
        ;; Do not retain vault-backed secrets in the plaintext memory cache.
        (remhash id lispm-mail--passwords)
-       (remhash id lispm-mail--fallback-preferred))
+       (lispm-mail--clear-reconcile-pending account))
       (_ (lispm-mail--fallback-password-write account password store)
          (if (eq lispm-mail-password-store 'lispm-auth)
-             (puthash id t lispm-mail--fallback-preferred)
-           (remhash id lispm-mail--fallback-preferred))
+             (lispm-mail--mark-reconcile-pending account)
+           (lispm-mail--clear-reconcile-pending account))
          (puthash id password lispm-mail--passwords)))))
 
 (defun lispm-mail-forget-password (account)
   "Forget ACCOUNT's password, here and where it is kept."
-  (let ((id (lispm-mail-account-id account)))
-    (remhash id lispm-mail--passwords)
-    (remhash id lispm-mail--fallback-preferred))
+  (remhash (lispm-mail-account-id account) lispm-mail--passwords)
+  (lispm-mail--clear-reconcile-pending account)
   (when (lispm-mail--secret-store-available-p)
     (lispm-mail--secret-delete (lispm-mail--secret-id account))
     (lispm-mail--secret-delete (lispm-mail--legacy-secret-id account)))
@@ -715,13 +788,13 @@ signing it in again, the refresh token."
        (lispm-mail--fallback-password-store)
      lispm-mail-password-store)))
 
-(defun lispm-mail-server (account which)
-  "Return ACCOUNT's server WHICH, `imap' or `smtp', with what logs in to
-it: its :password, or, for an account signing in on its provider's
-page, its :oauth, as `lispm-mail-sign-in-oauth' makes it, nil while it
-is not signed in."
+(defun lispm-mail-server (account which &optional no-prompt)
+  "Return ACCOUNT's server WHICH, `imap' or `smtp', with what logs in to it.
+When NO-PROMPT is non-nil, do not prompt to unlock a locked LispM Auth
+store.  Includes :password, or :oauth as `lispm-mail-sign-in-oauth'
+makes it (nil while not signed in)."
   (let ((server (plist-get account (if (eq which 'imap) :imap :smtp)))
-        (secret (lispm-mail-password account)))
+        (secret (lispm-mail-password account no-prompt)))
     (append (if-let* ((kind (plist-get account :sign-in)))
                 (list :oauth (and secret (lispm-mail-sign-in-oauth kind secret)))
               (list :password secret))
