@@ -99,6 +99,11 @@
 
 ;;; Code:
 
+(eval-and-compile
+  (when-let* ((file (or load-file-name buffer-file-name))
+              (dir (file-name-directory file)))
+    (add-to-list 'load-path dir)))
+
 (require 'cl-lib)
 (require 'seq)
 (require 'subr-x)
@@ -107,15 +112,9 @@
 (require 'mail-parse)
 (require 'rfc2047)
 (require 'qp)
-(require 'smtpmail)
 (require 'nsm)
 (require 'time-date)
-(require 'url)
-(require 'url-http)
-(require 'url-util)
-
-(defconst lispm-mail-worker-tag "\e[lispm-mail] "
-  "What begins each answer of a background Emacs, on a line of its own.")
+(require 'lispm-mail-worker-transport)
 
 (defconst lispm-mail-worker-header-fields
   '("DATE" "FROM" "TO" "CC" "REPLY-TO" "SUBJECT" "MESSAGE-ID" "IN-REPLY-TO" "REFERENCES"
@@ -128,28 +127,7 @@
 (defvar lispm-mail-worker--buffer nil
   "The buffer of the connection to the IMAP server, or nil.")
 
-(defvar lispm-mail-worker--token nil
-  "The access token got last: (TOKEN EXPIRES REFRESH-TOKEN), EXPIRES a
-`float-time', REFRESH-TOKEN the one to get the next with.")
-
-;;;; Saying
-
-(defun lispm-mail-worker-print (form)
-  "Return FORM printed on one line of ASCII, to be read back."
-  (let ((print-length nil)
-        (print-level nil)
-        (print-circle nil)
-        (print-escape-newlines t)
-        (print-escape-control-characters t)
-        (print-escape-nonascii t)
-        (print-escape-multibyte t))
-    (prin1-to-string form)))
-
-(defun lispm-mail-worker--say (form)
-  "Say FORM, an answer, on standard output."
-  ;; Unlike `princ', which batch Emacs keeps until it exits, this
-  ;; reaches the Emacs asking at once.
-  (send-string-to-terminal (concat "\n" lispm-mail-worker-tag (lispm-mail-worker-print form) "\n")))
+;;;; Refusing interactive prompts
 
 (defun lispm-mail-worker--refuse (&rest _)
   "Fail a question asked: nobody is there to answer it."
@@ -181,79 +159,21 @@
         (push (if (= start end) (number-to-string start) (format "%d:%d" start end)) runs)))
     (string-join (nreverse runs) ",")))
 
-;;;; Signing in with a token
-
-(defun lispm-mail-worker--token-error (answer)
-  "Return what ANSWER, a token endpoint's refusal, says, in words."
-  (let ((code (alist-get 'error answer))
-        (text (alist-get 'error_description answer)))
-    (cond
-     ((member code '("invalid_grant" "interaction_required" "consent_required"))
-      "The account is no longer signed in: sign in again in its settings")
-     ((stringp text)
-      ;; Microsoft follows what it says with its trace and correlation IDs.
-      (string-trim (car (split-string text "\\(\r?\n\\| Trace ID:\\)"))))
-     (t (format "The sign-in failed: %s" code)))))
-
-(defun lispm-mail-worker-token-answer (buffer)
-  "Return what BUFFER, a token endpoint's HTTP response, gives:
-\(:access-token :refresh-token :expires-in).  Signal an error saying
-why when it refuses."
-  (with-current-buffer buffer
-    (goto-char (point-min))
-    (let ((answer (and (re-search-forward "\r?\n\r?\n" nil t)
-                       (ignore-errors
-                         (json-parse-string
-                          (decode-coding-string (buffer-substring-no-properties (point) (point-max))
-                                                'utf-8)
-                          :object-type 'alist :null-object nil)))))
-      (cond
-       ((stringp (alist-get 'access_token answer))
-        (list :access-token (alist-get 'access_token answer)
-              :refresh-token (alist-get 'refresh_token answer)
-              :expires-in (let ((expires (alist-get 'expires_in answer)))
-                            (if (stringp expires) (string-to-number expires) (or expires 3600)))))
-       ((alist-get 'error answer)
-        (error "%s" (lispm-mail-worker--token-error answer)))
-       (t (error "The sign-in server did not answer"))))))
-
-(defun lispm-mail-worker-token-request (fields)
-  "Return FIELDS, ((NAME VALUE) ...), as a token request's body,
-without those whose VALUE is nil."
-  (url-build-query-string (seq-filter #'cadr fields)))
-
-(defun lispm-mail-worker-access-token (oauth)
-  "Return an access token for OAUTH, a server's :oauth: the one it gives,
-or one got with its refresh token, kept until it expires."
-  (or (plist-get oauth :access-token)
-      (pcase-let ((`(,token ,expires) lispm-mail-worker--token))
-        (and token (< (float-time) (- expires 60)) token))
-      (let* ((refresh (or (nth 2 lispm-mail-worker--token) (plist-get oauth :refresh-token)))
-             (url-request-method "POST")
-             (url-request-extra-headers '(("Content-Type" . "application/x-www-form-urlencoded")))
-             (url-request-data (lispm-mail-worker-token-request
-                                `(("client_id" ,(plist-get oauth :client-id))
-                                  ("client_secret" ,(plist-get oauth :client-secret))
-                                  ("grant_type" "refresh_token")
-                                  ("refresh_token" ,refresh)
-                                  ("scope" ,(plist-get oauth :scope)))))
-             (buffer (progn
-                       (unless (and refresh (plist-get oauth :client-id))
-                         (error "The account is not signed in: sign in in its settings"))
-                       (url-retrieve-synchronously (plist-get oauth :token-url) t t 60))))
-        (unless buffer
-          (error "The sign-in server did not answer"))
-        (let ((answer (unwind-protect (lispm-mail-worker-token-answer buffer)
-                        (kill-buffer buffer))))
-          (let ((newer (or (plist-get answer :refresh-token) refresh)))
-            (setq lispm-mail-worker--token (list (plist-get answer :access-token)
-                                                 (+ (float-time) (plist-get answer :expires-in))
-                                                 newer))
-            (unless (equal newer refresh)
-              (lispm-mail-worker--say (list nil 'refresh-token newer))))
-          (plist-get answer :access-token)))))
-
 ;;;; The IMAP server
+
+(defun lispm-mail-worker--close-safely (buffer)
+  "Close the IMAP connection in BUFFER if live, ignoring transport errors."
+  (when (buffer-live-p buffer)
+    (condition-case nil
+        (imap-close buffer)
+      ((file-error error) nil))))
+
+(defun lispm-mail-worker--logout-safely (buffer)
+  "Log out of the IMAP connection in BUFFER if open, ignoring transport errors."
+  (when (and (buffer-live-p buffer) (imap-opened buffer))
+    (condition-case nil
+        (imap-logout buffer)
+      ((file-error error) nil))))
 
 (defun lispm-mail-worker--stream (security)
   "Return imap.el's stream for SECURITY."
@@ -294,12 +214,6 @@ and log in; return BUFFER.  Signal an error saying why when it fails."
                  (if (stringp said) (concat ": " said) "")))))
     buffer))
 
-(defun lispm-mail-worker-xoauth2 (user token)
-  "Return what SASL XOAUTH2 says to log USER in with TOKEN, base64-encoded."
-  (base64-encode-string
-   (encode-coding-string (concat "user=" user "\1auth=Bearer " token "\1\1") 'utf-8)
-   t))
-
 (defun lispm-mail-worker--xoauth2 (user token buffer)
   "Log in as USER with TOKEN, an access token, on BUFFER's connection.
 Return t, or what the server said refusing it, or nil."
@@ -310,7 +224,9 @@ Return t, or what the server said refusing it, or nil."
                             ;; Refusing, the server says why in a
                             ;; challenge, to be answered empty.
                             (lambda (challenge)
-                              (setq said (ignore-errors (base64-decode-string challenge)))
+                              (setq said (condition-case nil
+                                             (base64-decode-string challenge)
+                                           (error nil)))
                               ""))
                       buffer))
           (progn (setq imap-state 'auth) t)
@@ -368,7 +284,9 @@ Signal an error when the server says it failed."
                       (when (or address name)
                         (cons (and name (string-trim (rfc2047-decode-string name)))
                               (and address (string-trim address))))))
-                  (ignore-errors (mail-header-parse-addresses text))))))
+                  (condition-case nil
+                      (mail-header-parse-addresses text)
+                    ((scan-error error) nil))))))
 
 (defun lispm-mail-worker-date (text)
   "Return the time TEXT, a date, says, in seconds since the epoch, or nil.
@@ -377,7 +295,9 @@ TEXT is as a Date field writes it, or as IMAP's INTERNALDATE does,
   (when (and text (not (string-blank-p text)))
     (let ((text (replace-regexp-in-string
                  "\\`[ \t]*\\([0-9]+\\)-\\([A-Za-z]+\\)-\\([0-9]+\\)" "\\1 \\2 \\3" text)))
-      (ignore-errors (time-convert (date-to-time text) 'integer)))))
+      (condition-case nil
+          (time-convert (date-to-time text) 'integer)
+        (error nil)))))
 
 (defun lispm-mail-worker--attachment-p (body)
   "Return non-nil when BODY, a body structure as imap.el parses it, holds
@@ -481,8 +401,9 @@ ENCODING and CHARSET: one line, quotations and markup left out."
   (let ((text (pcase (and encoding (upcase encoding))
                 ("BASE64"
                  (let ((clean (replace-regexp-in-string "[^A-Za-z0-9+/=]" "" bytes)))
-                   (or (ignore-errors
-                         (base64-decode-string (substring clean 0 (* 4 (/ (length clean) 4)))))
+                   (or (condition-case nil
+                           (base64-decode-string (substring clean 0 (* 4 (/ (length clean) 4))))
+                         (error nil))
                        "")))
                 ("QUOTED-PRINTABLE" (quoted-printable-decode-string bytes))
                 (_ bytes))))
@@ -506,8 +427,7 @@ ENCODING and CHARSET: one line, quotations and markup left out."
 (defun lispm-mail-worker--connect (properties)
   "Connect to the IMAP server PROPERTIES say; return its capabilities."
   (setq lispm-mail-worker--imap properties)
-  (when (buffer-live-p lispm-mail-worker--buffer)
-    (ignore-errors (imap-close lispm-mail-worker--buffer)))
+  (lispm-mail-worker--close-safely lispm-mail-worker--buffer)
   (setq lispm-mail-worker--buffer nil)
   (let ((buffer (lispm-mail-worker--connection)))
     (mapcar #'symbol-name (imap-capability nil buffer))))
@@ -522,8 +442,12 @@ ENCODING and CHARSET: one line, quotations and markup left out."
                      (counts (and status
                                   (not (member-ignore-case "\\Noselect" flags))
                                   (not (member-ignore-case "\\NonExistent" flags))
-                                  (ignore-errors
-                                    (imap-mailbox-status name '(messages unseen) buffer)))))
+                                  (condition-case err
+                                      (imap-mailbox-status name '(messages unseen) buffer)
+                                    (error
+                                     (message "lispm-mail: status failed for %s: %s"
+                                              name (error-message-string err))
+                                     nil)))))
                 (list :name name
                       :delimiter (imap-mailbox-get 'delimiter name buffer)
                       :flags flags
@@ -750,13 +674,6 @@ connection: only them, when the server can, else all marked."
       (lispm-mail-worker--expunge (list :mailbox (plist-get properties :mailbox) :uids uids)))
     (length uids)))
 
-(defun lispm-mail-worker--smtp-type (security)
-  "Return smtpmail's stream type for SECURITY."
-  (pcase security
-    ('tls 'ssl)
-    ('starttls 'starttls)
-    (_ 'plain)))
-
 (defun lispm-mail-worker--send (properties)
   "Send the message of PROPERTIES' :file through their :smtp server, or
 its provider's API, when its :oauth names where."
@@ -782,221 +699,7 @@ its provider's API, when its :oauth names where."
           (delete-file copy))))
     t))
 
-(defun lispm-mail-worker--send-smtp (smtp file separator)
-  "Send the message of FILE, its headers ended by SEPARATOR, through SMTP."
-  (let* ((user (plist-get smtp :user))
-         (oauth (plist-get smtp :oauth))
-         ;; Signing in, the access token is given as the password.
-         (password (if oauth (lispm-mail-worker-access-token oauth) (plist-get smtp :password))))
-    (with-temp-buffer
-      (let ((coding-system-for-read 'raw-text))
-        (insert-file-contents file))
-      (let ((mail-header-separator separator)
-            (smtpmail-smtp-server (plist-get smtp :host))
-            (smtpmail-smtp-service (plist-get smtp :port))
-            (smtpmail-stream-type (lispm-mail-worker--smtp-type (plist-get smtp :security)))
-            (smtpmail-smtp-user user)
-            (smtpmail-queue-mail nil)
-            (smtpmail-debug-info nil)
-            (smtpmail-warn-about-unknown-extensions nil)
-            (smtpmail-auth-supported (if oauth '(xoauth2) smtpmail-auth-supported)))
-        ;; smtpmail asks auth-source for the password, which is given
-        ;; here; it logs in when the server offers to.
-        (cl-letf (((symbol-function 'auth-source-search)
-                   (lambda (&rest _)
-                     (and user password
-                          (list (list :host smtpmail-smtp-server :port smtpmail-smtp-service
-                                      :user user :secret password))))))
-          (smtpmail-send-it))))))
-
-(defun lispm-mail-worker-message-bytes (file separator)
-  "Return the message of FILE, its headers ended by SEPARATOR, as it goes
-to a provider's API: the separator a blank line, each line ended in
-CRLF.  Its Bcc stays: the provider sends to it, and takes it out."
-  (with-temp-buffer
-    (set-buffer-multibyte nil)
-    (let ((coding-system-for-read 'binary))
-      (insert-file-contents file))
-    (goto-char (point-min))
-    (when (re-search-forward (concat "^" (regexp-quote separator) "\n") nil t)
-      (replace-match "\n" t t))
-    (goto-char (point-min))
-    (while (search-forward "\n" nil t)
-      (unless (eq (char-before (1- (point))) ?\r)
-        (replace-match "\r\n" t t)))
-    (buffer-string)))
-
-(defun lispm-mail-worker-http-answer (buffer)
-  "Return what BUFFER, an HTTP response, says: (STATUS . ANSWER), STATUS
-its code, ANSWER its body read as JSON, an alist, or nil."
-  (with-current-buffer buffer
-    (goto-char (point-min))
-    (cons (and (looking-at "HTTP/[0-9.]+ \\([0-9]+\\)") (string-to-number (match-string 1)))
-          (and (re-search-forward "\r?\n\r?\n" nil t)
-               (ignore-errors
-                 (json-parse-string
-                  (decode-coding-string (buffer-substring-no-properties (point) (point-max)) 'utf-8)
-                  :object-type 'alist :null-object nil))))))
-
-(defun lispm-mail-worker--api (oauth url &optional message)
-  "Ask the provider's API at URL, signed in with OAUTH: POST MESSAGE, a
-message's bytes, or GET without.  Return its ANSWER, read as JSON, an
-alist.  An access token refused is got anew, once: it was taken back
-before it expired.  Signal an error saying why when the API refuses."
-  (let ((again t)
-        answer)
-    (while again
-      (let* ((url-request-method (if message "POST" "GET"))
-             (url-request-extra-headers
-              `(("Authorization" . ,(concat "Bearer " (lispm-mail-worker-access-token oauth)))
-                ,@(and message '(("Content-Type" . "message/rfc822")))))
-             (url-request-data message)
-             (buffer (url-retrieve-synchronously url t t 300))
-             (said (if buffer
-                       (unwind-protect (lispm-mail-worker-http-answer buffer)
-                         (kill-buffer buffer))
-                     (error "%s did not answer" (url-host (url-generic-parse-url url))))))
-        (cond ((and (car said) (<= 200 (car said) 299))
-               (setq answer (cdr said) again nil))
-              ((and (eql (car said) 401) (eq again t))
-               ;; Got anew, once: the one given, or kept, no longer.
-               (setq oauth (plist-put (copy-sequence oauth) :access-token nil)
-                     lispm-mail-worker--token (and lispm-mail-worker--token
-                                                   (list nil 0 (nth 2 lispm-mail-worker--token)))
-                     again 'once))
-              (t
-               (error "%s" (lispm-mail-worker--api-error said))))))
-    answer))
-
-(defun lispm-mail-worker--api-error (said)
-  "Return what SAID, (STATUS . ANSWER) of a provider's API refusing, says."
-  (pcase-let* ((`(,status . ,answer) said)
-               (text (alist-get 'message (alist-get 'error answer))))
-    (cond ((eql status 401) "The account is no longer signed in: sign in again in its settings")
-          ((stringp text) (format "The server refused: %s" text))
-          (status (format "The server refused (HTTP %d)" status))
-          (t "The server's answer could not be read"))))
-
-(defun lispm-mail-worker--send-https (oauth file separator)
-  "Send the message of FILE, its headers ended by SEPARATOR, through the
-API of OAUTH's provider, at its :send-url; return the message's ID there."
-  (or (alist-get 'id (lispm-mail-worker--api oauth (plist-get oauth :send-url)
-                                             (lispm-mail-worker-message-bytes file separator)))
-      t))
-
-(defun lispm-mail-worker-check-https (server)
-  "Ask the API SERVER's :oauth sends through whether it would, signed in.
-Return t, or signal an error saying what went wrong."
-  (let ((oauth (plist-get server :oauth)))
-    (unless oauth
-      (error "The account is not signed in: sign in in its settings"))
-    (lispm-mail-worker--api oauth (plist-get oauth :send-check-url))
-    t))
-
-;;;; Checking a server
-
-(defun lispm-mail-worker--smtp-reply (process)
-  "Wait for the SMTP server's reply on PROCESS, its lines up to the last:
-\(CODE . TEXT)."
-  (with-current-buffer (process-buffer process)
-    (let ((deadline (+ (float-time) 30)))
-      (while (and (not (save-excursion
-                         (goto-char (point-min))
-                         (re-search-forward "^[0-9][0-9][0-9] .*\r?\n" nil t)))
-                  (process-live-p process)
-                  (< (float-time) deadline))
-        (accept-process-output process 1))
-      (goto-char (point-min))
-      (if (re-search-forward "^\\([0-9][0-9][0-9]\\) .*?\r?\n" nil t)
-          (prog1 (cons (string-to-number (match-string 1))
-                       (string-trim (buffer-substring (point-min) (point))))
-            (delete-region (point-min) (point)))
-        (error "The server did not answer")))))
-
-(defun lispm-mail-worker--smtp-say (process text)
-  "Send TEXT, an SMTP command, on PROCESS and return the reply."
-  (with-current-buffer (process-buffer process) (erase-buffer))
-  (process-send-string process (concat text "\r\n"))
-  (lispm-mail-worker--smtp-reply process))
-
-(defconst lispm-mail-worker-smtp-greeting-timeout 30
-  "Seconds an SMTP server checked has to greet and say what it can do.")
-
-(defun lispm-mail-worker-check-smtp (server)
-  "Connect to SERVER, an SMTP server as `send' takes it, and log in.
-Return t, or signal an error saying what went wrong."
-  (let ((buffer (generate-new-buffer " *lispm-mail smtp*"))
-        (security (plist-get server :security))
-        (process nil))
-    (unwind-protect
-        (let* ((result (with-timeout (lispm-mail-worker-smtp-greeting-timeout
-                                      (error (concat "%s did not answer at port %s: a firewall"
-                                                     " or proxy may be stopping mail from being sent")
-                                             (plist-get server :host) (plist-get server :port)))
-                         (open-network-stream
-                          "lispm-mail-smtp" buffer (plist-get server :host) (plist-get server :port)
-                          :type (pcase security ('tls 'tls) ('starttls 'starttls) (_ 'plain))
-                          :return-list t
-                          :end-of-command "^[0-9][0-9][0-9] .*\r?\n"
-                          :success "^2"
-                          :capability-command "EHLO lispm\r\n"
-                          :starttls-function (lambda (capabilities)
-                                               (and (string-match-p "STARTTLS" capabilities)
-                                                    "STARTTLS\r\n")))))
-               ;; Over TLS, what the server can do was asked as it was
-               ;; connected to; in plain text, it is asked now.
-               (capabilities (plist-get (cdr result) :capabilities)))
-          (setq process (car result))
-          (unless (and process (process-live-p process))
-            (error "%s" (or (plist-get (cdr result) :error)
-                            (format "Cannot reach %s at port %s"
-                                    (plist-get server :host) (plist-get server :port)))))
-          (unless capabilities
-            (setq capabilities (cdr (lispm-mail-worker--smtp-say process "EHLO lispm"))))
-          (when-let* ((user (plist-get server :user))
-                      ((not (string-empty-p user)))
-                      ((or (plist-get server :oauth) (plist-get server :password))))
-            (let* ((password (plist-get server :password))
-                   (reply
-                    (cond
-                     ((plist-get server :oauth)
-                      (unless (string-match-p "AUTH.*XOAUTH2" capabilities)
-                        (error "The server offers no sign-in with a token"))
-                      (let ((reply (lispm-mail-worker--smtp-say
-                                    process (concat "AUTH XOAUTH2 "
-                                                    (lispm-mail-worker-xoauth2
-                                                     user (lispm-mail-worker-access-token
-                                                           (plist-get server :oauth)))))))
-                        ;; Refusing, the server says why in a challenge,
-                        ;; to be answered empty.
-                        (if (= (car reply) 334)
-                            (lispm-mail-worker--smtp-say process "")
-                          reply)))
-                     ((string-match-p "AUTH.*PLAIN" capabilities)
-                      (lispm-mail-worker--smtp-say
-                       process (concat "AUTH PLAIN "
-                                       (base64-encode-string
-                                        (encode-coding-string (concat "\0" user "\0" password)
-                                                              'utf-8)
-                                        t))))
-                     ((string-match-p "AUTH.*LOGIN" capabilities)
-                      (lispm-mail-worker--smtp-say process "AUTH LOGIN")
-                      (lispm-mail-worker--smtp-say
-                       process (base64-encode-string (encode-coding-string user 'utf-8) t))
-                      (lispm-mail-worker--smtp-say
-                       process (base64-encode-string (encode-coding-string password 'utf-8) t)))
-                     (t (error "The server offers no way to log in that LispM Mail knows")))))
-              (unless (= (car reply) 235)
-                (error (if (plist-get server :oauth)
-                           "The server refused the sign-in: %s"
-                         "The server refused the user name or password: %s")
-                       (cdr reply)))))
-          (ignore-errors (lispm-mail-worker--smtp-say process "QUIT"))
-          t)
-      ;; The connection's, even while it was being opened.
-      (when-let* ((live (get-buffer-process buffer)))
-        (delete-process live))
-      (kill-buffer buffer))))
+;;;; Checking servers
 
 (defun lispm-mail-worker--check (properties)
   "Connect to the servers PROPERTIES give and log in; say how each went."
@@ -1005,9 +708,9 @@ Return t, or signal an error saying what went wrong."
                     (let ((buffer (generate-new-buffer " *lispm-mail check*")))
                       (unwind-protect
                           (progn (lispm-mail-worker--log-in imap buffer)
-                                 (ignore-errors (imap-logout buffer))
+                                 (lispm-mail-worker--logout-safely buffer)
                                  t)
-                        (ignore-errors (imap-close buffer))
+                        (lispm-mail-worker--close-safely buffer)
                         (kill-buffer buffer)))
                   (error (lispm-mail-worker-reason err))))
         :smtp (when-let* ((smtp (plist-get properties :smtp)))
@@ -1026,7 +729,7 @@ it cannot read, skip it, and return nil."
       (error
        (message "lispm-mail: skipped a body structure: %s" (error-message-string err))
        (goto-char start)
-       (unless (ignore-errors (forward-sexp) t)
+       (unless (condition-case nil (progn (forward-sexp) t) (scan-error nil))
          (goto-char (point-max)))
        nil))))
 
@@ -1083,7 +786,7 @@ next, which would otherwise wait in its buffer for more of the server."
 (defun lispm-mail-worker--drop-connection ()
   "Close the connection to the IMAP server; the next request opens it again."
   (when (buffer-live-p lispm-mail-worker--buffer)
-    (ignore-errors (imap-close lispm-mail-worker--buffer))
+    (lispm-mail-worker--close-safely lispm-mail-worker--buffer)
     (kill-buffer lispm-mail-worker--buffer))
   (setq lispm-mail-worker--buffer nil))
 
@@ -1106,8 +809,7 @@ next, which would otherwise wait in its buffer for more of the server."
               (if (consp request)
                   (lispm-mail-worker--say (lispm-mail-worker-answer request))
                 (message "lispm-mail: not a request: %s" line))))))))
-  (when (buffer-live-p lispm-mail-worker--buffer)
-    (ignore-errors (imap-logout lispm-mail-worker--buffer)))
+  (lispm-mail-worker--logout-safely lispm-mail-worker--buffer)
   (kill-emacs 0))
 
 (provide 'lispm-mail-worker)
