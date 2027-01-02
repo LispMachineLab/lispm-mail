@@ -2,7 +2,7 @@ EMACS ?= emacs
 # LispM UI (including Kit), with which the windows declare their commands
 # and whose forms the settings are: a checkout beside this one by default.
 LISPM_UI ?= ../lispm-ui
-LOAD_PATH = -L . -L $(LISPM_UI)
+LOAD_PATH = -L . $(foreach dir,$(wildcard $(LISPM_UI) $(LISPM_UI)/src $(LISPM_UI)/src/*),-L $(dir))
 
 FILES = lispm-mail-worker-transport.el lispm-mail-worker.el lispm-mail-style.el lispm-mail-accounts.el \
 	lispm-mail-data.el lispm-mail-sign-in.el lispm-mail-view.el lispm-mail-compose.el \
