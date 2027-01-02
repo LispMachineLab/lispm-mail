@@ -4,166 +4,27 @@
 #+HTML: <p align="center"><a href="https://github.com/LispMachineLab/lispm-mail/actions/workflows/test.yml"><img src="https://github.com/LispMachineLab/lispm-mail/actions/workflows/test.yml/badge.svg" alt="test" /></a></p>
 #+HTML: <p align="center"><a href="https://lispm.ai">Website</a> · <a href="https://github.com/LispMachineLab/lispm">LispM</a> · <a href="https://github.com/LispMachineLab/lispm-desktop">LispM Desktop</a> · <a href="https://github.com/LispMachineLab/lispm-store">App Store</a></p>
 
-Emacs's own mail, in a classic-style window.  Emacs has always come with everything mail needs,
-imap.el to read it, smtpmail to send it, message mode to write it, mm and shr to show MIME and
-HTML, auth-source for passwords, but with no window to set an account up in, and Rmail, a reader
-of mail spools, behind Read Mail.  LispM Mail puts them together as the mail programs of the
-classic Mac did, Outlook Express and Eudora: a folder list on the left, each account's folders
-under it with how many messages are unread; a table of the folder's messages, sorted by any of
-its columns, the unread ones bold under a closed envelope; the message chosen under it, its
-headers in a box over its text, its attachments listed there.  Accounts are added in a form that
-fills their servers in from the address.  It is an application of [[https://github.com/LispMachineLab/lispm-desktop][LispM Desktop]], which its App
-Store installs and dresses in its own look, and works in any Emacs 30.1 or later.  In code, the
-prefix is ~lispm-mail-~.
+Emacs's own mail (=imap.el=, =smtpmail=, =message-mode=, =mm=, =shr=) in a classic three-pane
+window: account folders with unread counts on the left, a sortable message table on top, and the
+selected message with headers and attachments below.  Works in any GNU Emacs 30.1+ and installs
+from [[https://github.com/LispMachineLab/lispm-desktop][LispM Desktop]]'s App Store.
 
-* What it needs
+* Quick start
 
-- *A mail account* whose server speaks IMAP and SMTP: Gmail, Outlook.com and Hotmail, iCloud,
-  Yahoo, Fastmail, QQ Mail, NetEase, Zoho, GMX, or a server of your own.  Proton Mail is read
-  through its Bridge.
-- *lispm-kit*, [[https://github.com/LispMachineLab/lispm-ui][LispM UI]] (=lispm-kit=), with which each window declares its commands once: their keys, their
-  menu items and, for the main ones, the words of a button.  The App Store installs it first.
-- *lispm-ui*, [[https://github.com/LispMachineLab/lispm-ui][LispM UI]], whose forms the settings and an account's form are, laid out as
-  dialogs and drawn in its look wherever it draws.  The App Store installs it first too.
+Install **LispM Mail** from LispM Desktop's App Store, or load it alongside =lispm-ui= in Emacs
+30.1+.  Run =M-x lispm-mail= and add any IMAP/SMTP account (Gmail, Outlook, iCloud, Fastmail,
+Proton Bridge, or your own server) through the account form.
 
-Nothing else: the rest is Emacs.
+* Highlights
 
-* Adding an account
+- *Built on Emacs mail*: No external sync daemon required; uses Emacs's built-in IMAP, SMTP, MIME, and HTML rendering.
+- *Guided account setup*: Auto-fills IMAP/SMTP server settings from your email address.
+- *Classic three-pane UI*: Folder sidebar, sortable message table, inline attachments, and full keyboard navigation.
 
-=M-x lispm-mail= opens the window; with no account yet, it offers to add one.  The form asks
-for a name, an address and a password, and fills the servers in from the address: those of the
-providers most people have are known, others are asked of Thunderbird's database of providers,
-and any can be typed.  Under the password, what the provider asks for is said.  *Test
-Connection* logs in to both servers and says how it went; *Save* keeps the account.
+* Reference & AI docs
 
-Gmail and Google Workspace sign in on Google's own page, and Outlook.com, Hotmail, Live and MSN
-on Microsoft's: their form has *Sign In with Google…* or *Sign In with Microsoft…* where the
-others have a password.  It opens the page in your browser, where you are likely signed in
-already; there you let LispM Mail read and send the account's mail, and the browser comes back
-to LispM Mail, on a port of this computer only, with a code.  LispM Mail exchanges it for a
-token, which logs in to the servers for an hour, and another, with which it gets the next; it
-never sees the password.  This is OAuth 2.0 as a program on a computer does it, with PKCE, the
-servers logged in to by SASL XOAUTH2.
-
-Google asks such a program for the secret of its client ID too.  LispM Mail's is kept out of
-its source: each release comes with it in =lispm-mail-secrets.eld=, written from the
-repository's secrets, and the App Store puts that file beside LispM Mail.  Run from a checkout,
-LispM Mail has none, and Gmail's sign-in says so; ~lispm-mail-google-client-secret~ takes the
-secret of a client ID of one's own.
-
-The password, or the token signing an account in, is kept in the macOS Keychain, given to its
-=security= program on its input, never on its command line; elsewhere, with auth-source, in the
-first of your ~auth-sources~.  Nothing else of an account is secret: it is kept with Customize,
-in ~lispm-mail-accounts~.
-
-* Reading
-
-| =n= =p=, =↓= =↑=     | the next and the previous message, shown as it is chosen |
-| =N=                  | the next unread message                                  |
-| =SPC=                | read on in the message; at its end, the next one         |
-| =RET=                | go to the message; on a draft, write on it               |
-| =TAB= =S-TAB=        | the next and the previous pane                           |
-| =G=                  | go to a mailbox, by its name                             |
-| click a column's name | sort the table by it, again to reverse it               |
-| =/=, =s=             | list only the messages holding words, as they are typed  |
-| =+=                  | list older messages too                                  |
-| =g=                  | get mail now                                             |
-| =P=                  | show this message's pictures from the web                |
-| =S=                  | save its attachments                                     |
-
-A message is marked read as it is shown, unless the settings say otherwise.  Its pictures on the
-web are not fetched unless asked, as each tells its sender the message was read, and when; those
-it holds itself are shown.  Its attachments are buttons, to open or to save.
-
-* Doing things to messages
-
-| =c=          | write a new message              |
-| =r= =a= =f=  | reply, reply to all, forward     |
-| =e=          | archive                          |
-| =d=          | move to the Trash; in the Trash, delete for good |
-| =J=          | move to Junk, or out of it       |
-| =m=          | move to a mailbox                |
-| =u=          | mark read, or unread             |
-| =!=          | flag, or no longer               |
-| =x= =U=      | select messages together, select none |
-| =M=          | mark the whole mailbox read      |
-
-=x= selects messages together; what is done then is done to them all.  It is done at once in the
-window and on the server after; when the server refuses, it is undone again.
-
-* Writing
-
-Messages are written in message mode, Emacs's own, with its keys: =C-c C-c= sends, =C-c C-a=
-attaches a file, =C-c C-k= discards.  =C-c C-d= or =C-x C-s= keeps a draft in the account's Drafts
-mailbox, on its server, each save replacing the one before, so that another mail program finds
-it too; once the message is sent, its draft goes.  =C-c C-f f= chooses another account to send
-from.  Addresses complete, =M-TAB=, from the mail kept.  A reply is written above the message it
-quotes, unless the settings say below.
-
-Mail goes in the background: the window closes at once.  A message that could not go stays in
-the Outbox, at the top of the mailboxes, with what went wrong, to be sent again.  A copy of each
-message sent is kept in the account's Sent mailbox, unless its server keeps one itself, as
-Gmail's does.  A Gmail account signed in with Google sends through Gmail's API, over HTTPS, not
-its SMTP server, whose ports many networks and proxies stop; *Test Connection* asks the API.
-
-* Settings
-
-=,= opens the settings: the accounts, to add, edit and remove; the account new mail is written
-from; how often mail is checked for, and how many messages a mailbox lists at first; whether the
-message is shown below the list or beside it; when messages are marked read; HTML or plain
-text; pictures from the web; replies above or below; whether LispM Mail is Emacs's mail; where
-passwords are kept.  Each change is saved at once, with Customize.
-
-* Emacs's mail
-
-Unless ~lispm-mail-use-for-emacs~ says not, LispM Mail is Emacs's mail: =C-x m= and =mailto:=
-links write with it (~mail-user-agent~), Read Mail opens it (~read-mail-command~), and the mail
-flag of ~display-time-mode~ shows its unread mail (~display-time-mail-function~), each only while
-left as Emacs has it, never over a choice of yours.
-
-* For programs
-
-Programs, agents among them, search, read and write mail with the accounts added, without the
-window:
-
-- ~lispm-mail-search-on-server~ searches an account's mail on its server: with Gmail's own
-  search on Gmail, in its syntax (=from:= =subject:= =after:= =has:attachment= …), in All Mail;
-  elsewhere for the messages holding every word, in the Inbox, or a mailbox named.
-- ~lispm-mail-read-message~ reads a message, fetched first: its headers, its text, the names of
-  its attachments.  It is not marked read.
-- ~lispm-mail-save-draft~ keeps a message in the account's Drafts mailbox, unsent;
-  ~lispm-mail-reply-fields~ gives what a reply is written with.  You send it from Drafts.
-- ~lispm-mail-move~ and ~lispm-mail-delete~ move messages and delete them, to the Trash.
-
-Each calls back once the server has answered.  The App Store's skill "Use Mail" gives LispM's
-agents these as tools.
-
-* How it works
-
-Each account has an Emacs of its own in the background, in batch, which loads
-[[file:lispm-mail-worker.el][lispm-mail-worker.el]] and nothing else: imap.el keeps a connection to the account's server, and
-smtpmail sends, or url.el, through Gmail's API.  The Emacs mail is read in asks it for what it needs, the most pressing first, a
-message to read before the first words of others, and never waits for the network.  What is
-fetched is kept in ~lispm-mail-directory~, readable by you alone: each mailbox's latest messages,
-shown at once when it is opened again, and each message read, opened again without the network.
-
-* Tests
-
-=make test compile= runs the tests and byte-compiles the files, warnings as errors.  No test
-speaks to a mail server: what the background Emacs does is tested on what imap.el would have
-parsed, one test starts a background Emacs to check a server that is not there, signing in is
-tested with a browser played on the loopback, and [[file:test/report.eml][test/report.eml]] is a message with text, HTML
-and an attachment.  LispM Kit and LispM UI are checkouts beside this one, or named by
-~LISPM_KIT~ and ~LISPM_UI~.
-
-* Releases
-
-A release published on GitHub runs the =release= workflow: =make secrets= writes
-=lispm-mail-secrets.eld= from the repository's secret ~GOOGLE_CLIENT_SECRET~, and the file is
-attached to the release, its SHA-256 in the run's summary for the App Store's catalog to pin.
-A new secret comes with a new release.
+- Full account setup, reading/composing keybindings, settings, programmatic API, and test commands: [[file:llms.txt][llms.txt]]
 
 * License
 
-Copyright (C) 2026 Ryan.K.  Free software under the GNU Affero General Public License, version 3
-or later (see [[file:LICENSE][LICENSE]]).
+AGPL-3.0-or-later. See [[file:LICENSE][LICENSE]].
